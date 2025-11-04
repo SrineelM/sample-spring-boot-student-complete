@@ -1,0 +1,295 @@
+################################################################################
+# SPRING BOOT STUDENT - COMPLETE APPLICATION CONFIGURATION
+# Educational reference for beginners and advanced users
+#
+# This configuration demonstrates:
+# - Performance optimization (connection pooling, caching, thread tuning)
+# - JVM garbage collection tuning (G1GC, ergonomic settings)
+# - Concurrency patterns (thread pools for async tasks)
+# - Resilience patterns (circuit breaker, retry)
+# - Monitoring and observability (actuator, metrics)
+# - Security configuration (JWT, method-level security)
+################################################################################
+
+################################################################################
+# SERVER CONFIGURATION - Tomcat Performance Tuning
+################################################################################
+server:
+  port: 8080
+  
+  # Graceful shutdown: give requests time to complete before terminating
+  shutdown: graceful
+  
+  # Tomcat performance tuning
+  tomcat:
+    threads:
+      max: 100               # Max request threads; tune based on CPU cores and memory
+      min-spare: 10          # Min threads kept warm (avoid slow ramp-up)
+    accept-count: 50         # Queue size for incoming connections when thread pool full
+    max-connections: 10000   # Max concurrent connections to accept
+    connection-timeout: 60000 # Connection establishment timeout (60 sec)
+    keep-alive-timeout: 60000 # Keep-alive timeout (60 sec)
+
+################################################################################
+# JVM GARBAGE COLLECTION TUNING
+################################################################################
+# For local development: java -Xms512m -Xmx1024m -XX:+UseG1GC app.jar
+# For production: java -Xms2048m -Xmx4096m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+ParallelRefProcEnabled app.jar
+#
+# G1GC Benefits:
+# - Predictable latency: MaxGCPauseMillis target (200ms = good balance)
+# - Scales to large heaps (useful for 4GB+ applications)
+# - Low fragmentation (better memory efficiency than CMS)
+#
+# Key Flags:
+# -XX:+UseG1GC                           Enable G1GC (default for Java 10+)
+# -XX:MaxGCPauseMillis=200              Target pause time (lower = more frequent GCs)
+# -XX:+ParallelRefProcEnabled           Parallel reference processing (faster pause times)
+# -XX:+UnlockDiagnosticVMOptions        Enable diagnostic options
+# -XX:G1SummarizeRSetStatsPeriod=1      GC stats (for analysis)
+# -XX:+UseStringDeduplication           Deduplicate String objects (memory saving)
+# -XX:+AlwaysPreTouch                   Pre-touch memory pages (consistent latency)
+#
+# Memory sizing guidelines:
+# - Xms = Xmx: Prevents heap resizing pauses (predictable latency)
+# - Heap size: 25-50% of system memory (leave room for OS and off-heap)
+# - Example: 16GB system → 4-8GB heap reasonable
+#
+# Monitor GC: jstat -gc <pid> 1000 (print GC stats every 1 second)
+
+################################################################################
+# SPRING CONFIGURATION
+################################################################################
+spring:
+  profiles:
+    active: dev  # Use 'prod' for production; adjust logging and caching
+  
+  # ============================================================================
+  # DATASOURCE & CONNECTION POOL (HikariCP)
+  # ============================================================================
+  datasource:
+    url: jdbc:h2:mem:demo;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE;MODE=MySQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+    
+    # HikariCP connection pool configuration
+    hikari:
+      maximum-pool-size: 20          # Max connections in pool (tune based on CPU cores)
+      minimum-idle: 5                # Min idle connections (avoid slow startup for first request)
+      connection-timeout: 30000      # Timeout getting connection from pool (30 sec)
+      idle-timeout: 600000           # Connection idle timeout (10 min); close unused
+      max-lifetime: 1800000          # Max connection lifetime (30 min); prevent stale connections
+      auto-commit: true              # Auto-commit mode (check if @Transactional assumes this)
+      leak-detection-threshold: 60000 # Detect connection leaks (60 sec)
+      connection-test-query: "SELECT 1"  # Test connection is alive
+      # Optimization: Reduce pool validation
+      validation-timeout: 5000
+  
+  # ============================================================================
+  # JPA / HIBERNATE ORM CONFIGURATION
+  # ============================================================================
+  jpa:
+    hibernate:
+      ddl-auto: update  # Change to 'validate' in production
+    show-sql: false     # Disable in production (perf cost of logging)
+    open-in-view: false # OSIV anti-pattern; close session after controller returns
+    
+    properties:
+      hibernate:
+        # SQL generation and formatting
+        format_sql: false            # Set true only for debugging (perf cost ~10%)
+        use_sql_comments: false      # SQL comments (perf cost)
+        dialect: org.hibernate.dialect.H2Dialect
+        
+        # Batch operations (significant perf improvement)
+        jdbc:
+          batch_size: 20             # Batch insert/update in groups of 20
+          fetch_size: 50             # Rows fetched per DB round trip
+        order_inserts: true          # Order INSERT statements (more batching)
+        order_updates: true          # Order UPDATE statements (more batching)
+        
+        # Query optimization
+        use_query_cache: false       # Don't cache queries (unless explicitly enabled)
+        use_second_level_cache: true # Allow @Cache on entities
+        cache:
+          use_structured_entries: true  # Better cache structure
+  
+  # ============================================================================
+  # CACHING CONFIGURATION (In-Memory with Caffeine)
+  # ============================================================================
+  cache:
+    type: caffeine
+    caffeine:
+      # spec: "maximumSize=10000,expireAfterWrite=10m,recordStats"
+      # Format: maximumSize=N (max entries), expireAfterWrite=10m (TTL),
+      #         expireAfterAccess=5m (idle timeout), recordStats (enable metrics)
+      spec: "maximumSize=1000,expireAfterWrite=10m,recordStats"
+  
+  # ============================================================================
+  # ASYNC TASK EXECUTION (Thread Pool for @Async)
+  # ============================================================================
+  # Used by @Async methods and event listeners
+  task:
+    execution:
+      pool:
+        core-size: 5                 # Core threads (always kept running)
+        max-size: 10                 # Max threads (scale up under load)
+        queue-capacity: 100          # Queue size when all threads busy
+        keep-alive: 60s              # How long to keep extra threads alive
+      thread-name-prefix: demo-async-
+      shutdown:
+        await-termination: true      # Wait for tasks on shutdown
+        await-termination-period: 30s  # Max wait time (respect graceful shutdown)
+    
+    # ========================================================================
+    # SCHEDULED TASK EXECUTION (Thread Pool for @Scheduled)
+    # ========================================================================
+    scheduling:
+      pool:
+        size: 5                      # Thread pool size for @Scheduled tasks
+      thread-name-prefix: demo-sched-
+      shutdown:
+        await-termination: true
+        await-termination-period: 30s
+
+################################################################################
+# ACTUATOR CONFIGURATION - Monitoring and Health Checks
+################################################################################
+# Actuator exposes metrics, health info, and diagnostics via HTTP endpoints
+# /actuator/health — Application health (used by K8s probes)
+# /actuator/metrics — Application metrics (CPU, memory, requests, etc.)
+# /actuator/prometheus — Prometheus-format metrics (for monitoring)
+# /actuator/env — Environment properties
+# /actuator/configprops — Configuration properties
+# /actuator/threaddump — Thread dump (useful for debugging)
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,env,configprops,threaddump
+  
+  # Health check endpoint
+  endpoint:
+    health:
+      show-details: always
+      probes:
+        enabled: true  # Enable liveness and readiness probes (K8s)
+  
+  # Metrics export
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+  
+  # Distributed tracing (optional)
+  tracing:
+    enabled: false  # Set true if using Micrometer Tracing + Tempo/Jaeger
+  
+  # Application tags for metrics
+  observations:
+    key-values:
+      application: demo-app
+      environment: dev
+      version: 2.0.0
+
+################################################################################
+# RESILIENCE4J CONFIGURATION - Fault Tolerance Patterns
+################################################################################
+# Circuit Breaker: Fail-fast when service unhealthy
+# Retry: Retry failed requests
+# Bulkhead: Limit concurrent calls
+# Rate Limiter: Limit request rate
+resilience4j:
+  # ============================================================================
+  # CIRCUIT BREAKER
+  # ============================================================================
+  circuitbreaker:
+    configs:
+      default:
+        registerHealthIndicator: true          # Expose health check
+        slidingWindowSize: 10                  # Last 10 calls evaluated
+        minimumNumberOfCalls: 3                # Need >= 3 calls before decision
+        failureRateThreshold: 50               # 50% failure = open circuit
+        slowCallRateThreshold: 100             # 100% slow calls = open
+        slowCallDurationThreshold: 2000ms      # Calls > 2s counted as slow
+        waitDurationInOpenState: 5000ms        # Time in OPEN before trying HALF_OPEN
+        permittedNumberOfCallsInHalfOpenState: 3  # Attempts in HALF_OPEN
+  
+  # ============================================================================
+  # RETRY
+  # ============================================================================
+  retry:
+    instances:
+      externalService:
+        max-attempts: 3
+        wait-duration: 500ms
+        retry-exceptions:
+          - java.net.ConnectException
+          - java.io.IOException
+          - java.net.SocketTimeoutException
+  
+  # ============================================================================
+  # BULKHEAD - Limit concurrent calls
+  # ============================================================================
+  bulkhead:
+    instances:
+      externalService:
+        max-concurrent-calls: 5     # Max 5 concurrent calls
+        max-wait-duration: 5s       # Max wait in queue
+  
+  # ============================================================================
+  # RATE LIMITER
+  # ============================================================================
+  ratelimiter:
+    instances:
+      externalService:
+        register-health-indicator: true
+        limit-refresh-period: 1m    # Refresh limit every minute
+        limit-for-period: 100       # 100 calls per minute
+        timeout-duration: 5s        # Wait up to 5s for available permit
+
+################################################################################
+# JWT CONFIGURATION
+################################################################################
+jwt:
+  secret: "demo-secret-key-change-in-production-use-strong-256-bit-key"
+  expiration: 3600000  # 1 hour in milliseconds
+
+################################################################################
+# LOGGING CONFIGURATION
+################################################################################
+# Logging levels: TRACE, DEBUG, INFO, WARN, ERROR, FATAL
+# Performance tip: Use DEBUG sparingly in production (I/O overhead)
+logging:
+  level:
+    root: INFO
+    org.springframework: INFO
+    org.springframework.web: INFO         # DEBUG for request tracing
+    org.springframework.security: INFO    # DEBUG for auth flow
+    org.springframework.data: INFO
+    org.hibernate: WARN                   # Hibernate is verbose at DEBUG
+    org.hibernate.SQL: INFO               # DEBUG to see SQL queries
+    org.hibernate.type.descriptor.sql.BasicBinder: WARN  # Bind parameters
+    com.example.demo: DEBUG               # Application logs
+    
+  # File output
+  file:
+    name: logs/application.log
+    max-size: 10MB
+    max-history: 10
+    total-size-cap: 100MB
+  
+  # Pattern: %d = timestamp, %thread = thread, %-5level = log level, %logger = class, %msg = message
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+
+################################################################################
+# APPLICATION PROPERTIES
+################################################################################
+app:
+  name: spring-boot-student-complete
+  version: 2.0.0
+  description: Educational Spring Boot sample for interviews and learning
+

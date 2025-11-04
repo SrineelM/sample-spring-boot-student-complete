@@ -1,0 +1,327 @@
+# ============================================================================
+# KUBERNETES DEPLOYMENT MANIFEST
+# ============================================================================
+# This manifest demonstrates production-grade Kubernetes deployment patterns.
+#
+# Components:
+# 1. Deployment: Manages replicas, rolling updates, resource allocation
+# 2. Service: Exposes pods to network (internal and external)
+# 3. HorizontalPodAutoscaler: Auto-scales based on metrics
+#
+# Key Features Demonstrated:
+# - Zero-downtime rolling updates (maxSurge/maxUnavailable)
+# - Graceful shutdown (terminationGracePeriodSeconds)
+# - Resource limits (prevents node starvation)
+# - Health probes (startup, liveness, readiness)
+# - Security context (non-root user)
+# - Pod anti-affinity (spread across nodes for HA)
+# - Auto-scaling based on CPU/memory
+#
+# ============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-boot-app
+  namespace: default
+  labels:
+    app: spring-boot-app
+    version: v2
+spec:
+  # ========================================================================
+  # REPLICA CONFIGURATION
+  # ========================================================================
+  replicas: 3  # Start with 3 pods; HPA will auto-scale
+  
+  # ========================================================================
+  # ROLLING UPDATE STRATEGY - Zero-downtime deployment
+  # ========================================================================
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # During update: Can have 1 extra pod (3 + 1 = 4 temporary)
+      # Allows gradual transition without stopping service
+      maxSurge: 1
+      # During update: 0 pods down (maintain service availability)
+      # Ensures zero-downtime deployment
+      maxUnavailable: 0
+  
+  # ========================================================================
+  # POD SELECTOR
+  # ========================================================================
+  selector:
+    matchLabels:
+      app: spring-boot-app
+  
+  # ========================================================================
+  # POD TEMPLATE - Specification for each pod
+  # ========================================================================
+  template:
+    metadata:
+      labels:
+        app: spring-boot-app
+    
+    spec:
+      # ====================================================================
+      # SECURITY CONTEXT - Run as non-root
+      # ====================================================================
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      
+      # ====================================================================
+      # CONTAINERS
+      # ====================================================================
+      containers:
+      - name: app
+        image: spring-boot-app:latest
+        imagePullPolicy: Always  # Always pull latest during dev
+        
+        # ==================================================================
+        # PORT EXPOSURE
+        # ==================================================================
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        
+        # ==================================================================
+        # RESOURCE LIMITS AND REQUESTS
+        # ==================================================================
+        # requests: Resources GUARANTEED to pod
+        # limits: Maximum resources pod can use
+        #
+        # If pod uses more than limits: kubelet kills pod (OOMKilled)
+        # If node doesn't have requested resources: pod pending
+        #
+        # CPU units: 1000m = 1 CPU core
+        # Memory units: 1Mi = 1 MiB, 1Gi = 1 GiB
+        #
+        # For Java apps:
+        # - Heap size (JVM): ~80% of memory limit
+        # - Non-heap (metaspace, code cache, etc): ~10-20%
+        #
+        # Example: 1024Mi memory limit
+        #   JVM -Xmx: 800m (80%)
+        #   Metaspace: 200m+
+        #
+        resources:
+          requests:
+            # Guaranteed allocation; pod not scheduled without this
+            memory: "512Mi"     # 512 MiB guaranteed
+            cpu: "250m"         # 0.25 CPU guaranteed (1000m = 1 core)
+          limits:
+            # Maximum allocation; pod killed if exceeded
+            memory: "1024Mi"    # 1 GiB max
+            cpu: "500m"         # 0.5 CPU max (throttled if exceeded)
+        
+        # ==================================================================
+        # STARTUP PROBE - Is app ready to receive traffic?
+        # ==================================================================
+        # Runs until success; then switches to livenessProbe
+        # Good for slow-starting apps (heavy initialization)
+        #
+        # Java apps often take 30-60+ seconds to start:
+        # - Spring context initialization
+        # - Bean creation
+        # - Connection pool warming
+        # - Cache initialization
+        #
+        # Gives app up to: initialDelaySeconds + (periodSeconds * failureThreshold)
+        # = 0 + (10 * 30) = 300 seconds = 5 minutes max startup time
+        #
+        # Endpoints:
+        # /actuator/health/liveness: App process alive (true even if broken)
+        # /actuator/health/readiness: App ready for requests (false if dependencies down)
+        # /actuator/health: Generic health check (startup or liveness endpoint)
+        startupProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: 8080
+          initialDelaySeconds: 0      # Start probing immediately
+          periodSeconds: 10           # Check every 10 seconds
+          timeoutSeconds: 3           # Wait max 3 seconds for response
+          failureThreshold: 30        # After 30 failures (300 sec), give up
+        
+        # ==================================================================
+        # LIVENESS PROBE - Is the application running?
+        # ==================================================================
+        # If fails: kubelet restarts the pod (kill + restart)
+        # Use for: Deadlock detection, thread exhaustion, hung connections
+        #
+        # Don't be too aggressive! Frequent restarts cause cascading failures.
+        # Usually coarser than readinessProbe.
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: 8080
+          initialDelaySeconds: 60     # Wait 60s before first check
+          periodSeconds: 10           # Check every 10 seconds
+          timeoutSeconds: 3           # Wait max 3 seconds
+          failureThreshold: 3         # After 3 failures (30 sec), restart
+        
+        # ==================================================================
+        # READINESS PROBE - Is the application ready for traffic?
+        # ==================================================================
+        # If fails: kubelet removes pod from Service (no traffic sent)
+        # If succeeds again: kubelet adds pod back to Service
+        # Use for: DB connection down, cache unavailable, startup incomplete
+        #
+        # Finer-grained than livenessProbe; can recover without restart
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: 8080
+          initialDelaySeconds: 30     # Wait 30s before first check
+          periodSeconds: 5            # Check every 5 seconds (frequent)
+          timeoutSeconds: 3           # Wait max 3 seconds
+          failureThreshold: 3         # After 3 failures, remove from Service
+        
+        # ==================================================================
+        # ENVIRONMENT VARIABLES
+        # ==================================================================
+        env:
+        - name: SPRING_PROFILES_ACTIVE
+          value: "prod"
+        - name: JAVA_OPTS
+          value: "-XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+UseStringDeduplication -Xms512m -Xmx1024m"
+        
+        # ================================================================
+        # VOLUME MOUNTS
+        # ================================================================
+        volumeMounts:
+        - name: logs
+          mountPath: /app/logs
+      
+      # ====================================================================
+      # GRACEFUL SHUTDOWN
+      # ====================================================================
+      # Period Kubernetes waits for app to shut down gracefully before SIGKILL
+      # Spring Boot respects SIGTERM: Stops accepting new requests, completes in-flight
+      # Set to match app shutdown time + buffer
+      #
+      # Sequence:
+      # 1. K8s sends SIGTERM
+      # 2. App stops accepting requests, completes in-flight (should be < terminationGracePeriodSeconds)
+      # 3. K8s waits termination Grace Period Seconds
+      # 4. K8s sends SIGKILL (force kill)
+      terminationGracePeriodSeconds: 30
+      
+      # ====================================================================
+      # VOLUMES
+      # ====================================================================
+      volumes:
+      - name: logs
+        emptyDir: {}  # Temporary storage; deleted when pod terminates
+      
+      # ====================================================================
+      # POD AFFINITY - Spread pods across nodes for HA
+      # ====================================================================
+      # This ensures pods don't all run on same node
+      # If node fails, some pods survive (HA)
+      affinity:
+        podAntiAffinity:
+          # preferredDuringSchedulingIgnoredDuringExecution: 
+          # Try to follow rule, but still schedule if impossible
+          # (vs requiredDuringSchedulingIgnoredDuringExecution which hard-requires)
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - spring-boot-app
+              # topologyKey: Kubernetes node label for grouping
+              # kubernetes.io/hostname: Schedule on different nodes
+              # topology.kubernetes.io/zone: Schedule in different zones (AZ)
+              topologyKey: kubernetes.io/hostname
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spring-boot-app-service
+  labels:
+    app: spring-boot-app
+spec:
+  type: LoadBalancer  # Exposes service externally via cloud LB (AWS ELB, Azure LB)
+  selector:
+    app: spring-boot-app
+  ports:
+  - port: 8080              # External port
+    targetPort: 8080        # Pod port
+    name: http
+    protocol: TCP
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: spring-boot-app-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: spring-boot-app
+  
+  # Scaling boundaries
+  minReplicas: 3      # Always keep >= 3 for HA
+  maxReplicas: 10     # Don't exceed 10 (cost control, coordination overhead)
+  
+  # ========================================================================
+  # METRICS-BASED SCALING
+  # ========================================================================
+  # Requires metrics-server pod in kube-system namespace
+  # Metrics collected every 15 seconds; decisions every 15-30 seconds
+  metrics:
+  # Scale based on CPU usage
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70    # If avg CPU > 70%, scale up
+                                   # If avg CPU < 70%, scale down (after 5 min wait)
+  
+  # Scale based on memory usage
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80    # If avg memory > 80%, scale up
+  
+  # Optional: Custom metrics from Prometheus (requires custom-metrics API)
+  # - type: Pods
+  #   pods:
+  #     metric:
+  #       name: http_requests_per_second
+  #     target:
+  #       type: AverageValue
+  #       averageValue: "1000"
+  
+  # ========================================================================
+  # SCALING BEHAVIOR (Advanced tuning)
+  # ========================================================================
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0     # Scale up immediately (aggressive)
+      policies:
+      - type: Percent
+        value: 100                       # Can double replicas each period
+        periodSeconds: 15
+      - type: Pods
+        value: 2                         # Or add 2 pods each period
+        periodSeconds: 15
+      selectPolicy: Max                  # Use whichever scales most
+    
+    scaleDown:
+      stabilizationWindowSeconds: 300   # Wait 5 minutes before scaling down (stable)
+      policies:
+      - type: Percent
+        value: 50                        # Can halve replicas each period
+        periodSeconds: 15
+      selectPolicy: Min                  # Use whichever scales least (conservative)
